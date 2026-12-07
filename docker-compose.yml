@@ -1,5 +1,4 @@
 services:
-
   mysql:
     image: mysql:8.3.0
     container_name: chat-application-mysql
@@ -23,6 +22,8 @@ services:
       --save 300 10
       --dir /data
       --dbfilename dump.rdb
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
     ports:
       - "6379:6379"
     volumes:
@@ -132,15 +133,21 @@ services:
       - ./loki/loki-config.yml:/etc/loki/loki-config.yml
       - loki-data:/loki
 
-  promtail:
-    image: grafana/promtail:3.2.0
-    container_name: chat-application-promtail
+  alloy:
+    image: grafana/alloy:latest
+    container_name: chat-application-alloy
     restart: always
-    command: -config.file=/etc/promtail/promtail-config.yml
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    ports:
+      - "12345:12345"
     volumes:
-      - ./promtail/promtail-config.yml:/etc/promtail/promtail-config.yml
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - promtail-positions:/positions
+      - alloy-data:/var/lib/alloy/data
     depends_on:
       - loki
 
@@ -150,4 +157,4 @@ volumes:
   redis-data:
   grafana-data:
   loki-data:
-  promtail-positions:
+  alloy-data:
