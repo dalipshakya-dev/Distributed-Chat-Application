@@ -134,7 +134,7 @@ services:
       - loki-data:/loki
 
   alloy:
-    image: grafana/alloy:latest
+    image: grafana/alloy:1.22.0
     container_name: chat-application-alloy
     restart: always
     command:
