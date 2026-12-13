@@ -35,7 +35,7 @@ A horizontally-scaled, real-time chat backend built with Spring Boot. Two statel
 │  MySQL   │   │   Redis   │   │   Kafka   │      │  Grafana +    │
 │ users,   │   │ streams,  │   │ message-  │      │  Prometheus + │
 │ messages,│   │ rate      │   │ sent      │      │  Loki +       │
-│ convos,  │   │ limits,   │   │ events    │      │  Promtail     │
+│ convos,  │   │ limits,   │   │ events    │      │  Alloy        │
 │ read     │   │ unread    │   └───────────┘      └───────────────┘
 │ status   │   │ counts,   │
 └──────────┘   │ refresh   │
@@ -69,7 +69,7 @@ Both backend instances are completely interchangeable. Neither holds session sta
 | Messaging | Apache Kafka 3.8 (KRaft) | Decoupled, retryable event processing — no ZooKeeper dependency |
 | Resilience | Resilience4j | Circuit breaker around the Redis write path |
 | Auth | JWT (jjwt) + BCrypt | Stateless access tokens, one-way password hashing |
-| Observability | Micrometer, Prometheus, Grafana, Loki, Promtail | Metrics, dashboards, and centralized structured logs |
+| Observability | Micrometer, Prometheus, Grafana, Loki, Grafana Alloy | Metrics, dashboards, and centralized structured logs; Alloy collects container logs and ships them to Loki |
 | Testing | JUnit 5, Mockito | Unit coverage on the service layer |
 | CI | GitHub Actions | `mvn test` on every push and pull request |
 | Containerization | Docker, Docker Compose | Two-instance local topology matching the horizontal-scaling story |
@@ -91,9 +91,9 @@ This is the path that exercises every layer of the system, and the one most wort
 1. Client sends a `SEND` frame to `/app/chat.sendMessage`, already authenticated from the CONNECT handshake.
 2. `ChatWebSocketController` resolves the sender and checks participation in the target conversation.
 3. `MessageService.createMessage` runs — this is the same method the REST endpoint calls, so the next three steps apply identically to both entry points:
-    - A sliding-window rate-limit check against Redis (20 messages / 10 seconds per user), rejecting before any other work happens.
-    - The message is saved to MySQL. This is the durability boundary — once this succeeds, the message exists regardless of what happens next.
-    - A `MessageSentEvent` is published to Kafka, wrapped in try/catch so a Kafka outage never rolls back the save.
+   - A sliding-window rate-limit check against Redis (20 messages / 10 seconds per user), rejecting before any other work happens.
+   - The message is saved to MySQL. This is the durability boundary — once this succeeds, the message exists regardless of what happens next.
+   - A `MessageSentEvent` is published to Kafka, wrapped in try/catch so a Kafka outage never rolls back the save.
 4. The saved message is serialized and handed to `ChatStreamPublisher`, which writes it to the `chat-messages` Redis Stream behind a circuit breaker.
 5. Each backend instance runs its own `RedisStreamConsumer`, polling the stream every 500ms from its own saved checkpoint. On receiving the new entry, it deserializes the payload and pushes it to `/topic/conversation/{id}` via STOMP — delivering it to whichever clients are connected to *that* instance.
 6. Independently, Kafka's `NotificationConsumer` and `UnreadCountConsumer` process the same event from their own partitions, updating push notifications and Redis-backed unread counters.
@@ -119,6 +119,8 @@ Each of these was a deliberate choice between real alternatives, not the only wa
 **Per-record error isolation in the stream consumer, with a dead-letter stream for failures.** An early version of `RedisStreamConsumer` wrapped the entire poll loop in a single try/catch. One malformed record would throw, the position would never advance past it, and the same bad record would be re-read and re-fail on every 500ms poll — permanently blocking every message behind it on that instance. The fix isolates error handling per record: a record that fails to parse or deliver is written to a `chat-messages.DLT` stream with its original ID and error message, and the consumer's position moves past it regardless. This was confirmed under a real injected malformed record during testing (see below).
 
 **Startup checkpoint reads fail safe rather than resetting to zero.** The original startup logic treated *any* failure to read the saved stream position — including a transient "Redis isn't up yet" — the same as "no checkpoint exists," and fell back to replaying the entire stream from the beginning. This caused real, observed replay of old messages to connected clients when a container restarted before Redis was reachable. The fix distinguishes the two cases explicitly: a confirmed absence of a checkpoint starts from zero, but a failed read leaves the position unset and the consumer retries on the next poll cycle, delivering nothing until it can confirm where it actually left off.
+
+**Grafana Alloy for log collection, replacing Promtail.** Promtail reached end of life on March 2, 2026: commercial support has ended, it receives no further updates, and all new log-collection development happens in Grafana Alloy. Rather than build on an agent with no future, the stack was migrated to Alloy, which is also a single collector that can handle logs, metrics, and traces if the pipeline grows. Details are in [Log collection](#log-collection-grafana-alloy).
 
 ## Resilience and Failure Testing
 
@@ -148,6 +150,26 @@ Every claim below was reproduced against the running two-instance Docker stack, 
 
 A correlation ID is generated per request and propagated through `MDC`, carried across HTTP filters, STOMP message handling, and Kafka consumer threads, so a single message's entire journey — REST call, MySQL write, Kafka publish, consumer processing, Redis delivery — can be traced with one query against Loki. Prometheus scrapes both instances independently with an `instance` label, and a provisioned Grafana dashboard tracks HTTP throughput, Redis stream poll rate, Kafka consumer lag, and HikariCP pool metrics. Health, liveness, and readiness probes check MySQL and Redis connectivity independently so an orchestrator can distinguish "starting up" from "degraded" from "healthy."
 
+
+### Log collection: Grafana Alloy
+
+Container logs reach Loki through Grafana Alloy, running as a container in the same Compose stack with read-only access to the Docker socket. The pipeline has four stages, defined in `alloy/config.alloy`:
+
+1. `discovery.docker` finds every running container through the Docker API.
+2. `discovery.relabel` promotes discovery metadata into queryable labels: the container name becomes `container`, and the Compose service name becomes `service`. Discovery metadata labels (prefixed `__meta_`) are dropped unless a relabel rule copies them, so without this stage the only label on the logs is the static `job`.
+3. `loki.source.docker` tails each container's log stream and attaches the relabelled labels.
+4. `loki.write` pushes the entries to Loki.
+
+This makes each instance independently queryable, and a single request traceable across both:
+
+```
+{service="backend1"}
+{container="chat-application-backend2"}
+{service=~"backend.*"} |= "cid=fea230ce"
+```
+
+**Why Alloy replaced Promtail.** Promtail was the original log shipper in this stack. Grafana deprecated it in favor of Alloy, and Promtail reached end of life on March 2, 2026, with commercial support ended and no further fixes or features. Staying on it would mean running an unmaintained component in the logging path, with no security patches. Alloy is Grafana's supported successor: it is actively developed, uses a component-based configuration where each stage is explicit and independently inspectable, and ships a debugging UI (served on port `12345` here) that shows the live state of every pipeline component. It also collects metrics and traces, so the same agent can take on more of the observability pipeline later without introducing another tool. The migration changed only the collection layer; Loki, Grafana, and the log format emitted by the application were untouched, and the correlation-ID queries work exactly as before.
+
 ## Testing
 
 Unit tests cover the service layer — authorization branches, cache interactions, Redis command sequencing, and edge cases — using JUnit 5 and Mockito, with the HTTP and WebSocket layers excluded so the business logic can be verified without a running server or database. One branch in the read-receipt authorization flow was identified as structurally unreachable (the participation check and the subsequent lookup share the same underlying query, so the "not found after being confirmed a participant" branch can never execute) and is documented inline rather than forced into an artificial test that could never meaningfully fail. GitHub Actions runs the full suite on every push and pull request against `main`.
@@ -161,7 +183,7 @@ cp docker-compose.env.example docker-compose.env   # set DB and Redis credential
 docker compose up -d --build
 ```
 
-This starts two backend instances (`:8080`, `:8081`), MySQL, Redis, Kafka, and the full observability stack (Prometheus on `:9090`, Grafana on `:3000`).
+This starts two backend instances (`:8080`, `:8081`), MySQL, Redis, Kafka, and the full observability stack (Prometheus on `:9090`, Grafana on `:3000`, Loki on `:3100`, Alloy UI on `:12345`).
 
 ```bash
 mvn clean test
@@ -169,8 +191,12 @@ mvn clean test
 
 ## Known Limitations and Future Work
 
-- **Read receipts are 1-on-1 only by design.** Extending to group conversations needs a per-participant read-tracking table; the current schema and query are explicitly scoped to the two-party case rather than silently assuming it.
-- **The rate limiter fails closed on a Redis outage.** Message sending stops entirely rather than continuing unlimited — a conscious trade-off favoring correctness of the limit over availability during a dependency failure, documented above rather than left implicit.
-- **Duplicate delivery is reduced, not eliminated.** The stream consumer delivers a message to WebSocket clients and then persists its checkpoint; a crash in the narrow window between those two steps would cause that one message to be redelivered after restart. The practical mitigation is client-side deduplication by message ID, which every delivered `MessageResponseDto` already carries.
-- **No frontend client** — this is a backend-only project; verification was performed through Postman, WebSocket test clients, and direct Redis/MySQL inspection.
-- **Refresh tokens are not rotated on use** — a given refresh token remains valid and reusable until its 7-day expiry rather than being replaced on each use, which would further reduce the window of exposure if one were leaked.
+- **Read receipts are a single status per message.** In a group conversation, the first participant to read a message marks it `READ` for everyone. Correct group semantics need a per-participant read-tracking table.
+- **Live delivery is not replayed after a circuit-breaker-open period.** Messages saved while Redis is unavailable are persisted to MySQL and published to Kafka, but never written to the Redis Stream, so connected clients receive them only when they reload history.
+- **The stream is capped at 1000 entries (`MAXLEN`).** A consumer that falls further behind than that loses those entries from live delivery. MySQL remains the source of truth.
+- **The rate limiter is not atomic.** Remove, count, and add run as separate commands, so concurrent requests can briefly exceed the limit. A Lua script would close this gap.
+- **Duplicate delivery is reduced, not eliminated.** The consumer delivers to WebSocket clients before saving its checkpoint. A crash between the two redelivers that message. If the checkpoint write fails during a Redis outage, a restart can replay several messages. Clients deduplicate by `MessageResponseDto.id`.
+- **Dead-lettering is best effort.** If the write to `chat-messages.DLT` fails, the record is skipped and not stored. The dead-letter stream has no size limit and no consumer yet.
+- **The rate limiter fails closed on a Redis outage.** Message sending stops entirely rather than continuing without a limit. This favors limit correctness over availability and was confirmed by testing.
+- **No frontend client yet.** Verification was done through Postman, WebSocket test clients, and direct Redis and MySQL inspection. A React client is planned.
+- **Refresh tokens are not rotated on use.** A leaked refresh token stays valid until logout or its 7-day expiry.
