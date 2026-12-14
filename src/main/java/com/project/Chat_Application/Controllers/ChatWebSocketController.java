@@ -19,10 +19,12 @@ import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.messaging.handler.annotation.MessageExceptionHandler;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
+import org.springframework.messaging.handler.annotation.support.MethodArgumentNotValidException;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.messaging.simp.annotation.SendToUser;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Controller;
-import org.springframework.messaging.handler.annotation.support.MethodArgumentNotValidException;
+
 import java.security.Principal;
 
 @Controller
@@ -35,18 +37,21 @@ public class ChatWebSocketController {
     private final ConversationParticipantInterface conversationParticipantInterface;
     private final ObjectMapper objectMapper;
     private final ChatStreamPublisher chatStreamPublisher;
+    private final SimpMessagingTemplate messagingTemplate;
 
     public ChatWebSocketController(
             MessageInterface messageInterface,
             UserInterface userInterface,
             ConversationParticipantInterface conversationParticipantInterface,
             ObjectMapper objectMapper,
-            ChatStreamPublisher chatStreamPublisher) {
+            ChatStreamPublisher chatStreamPublisher,
+            SimpMessagingTemplate messagingTemplate) {
         this.messageInterface = messageInterface;
         this.userInterface = userInterface;
         this.conversationParticipantInterface = conversationParticipantInterface;
         this.objectMapper = objectMapper;
         this.chatStreamPublisher = chatStreamPublisher;
+        this.messagingTemplate = messagingTemplate;
     }
 
     @MessageMapping("/chat.sendMessage")
@@ -72,6 +77,18 @@ public class ChatWebSocketController {
         chatStreamPublisher.publish(jsonString, CorrelationId.orNone());
     }
 
+    @MessageExceptionHandler(MethodArgumentNotValidException.class)
+    public void handleValidation(MethodArgumentNotValidException ex, Principal principal) {
+        String message = ex.getBindingResult().getFieldErrors().stream()
+                .map(e -> e.getField() + " " + e.getDefaultMessage())
+                .findFirst()
+                .orElse("Invalid message");
+        log.warn("STOMP validation failed: {}", message);
+        if (principal != null) {
+            messagingTemplate.convertAndSendToUser(principal.getName(), "/queue/errors", message);
+        }
+    }
+
     @MessageExceptionHandler(AccessDeniedException.class)
     @SendToUser("/queue/errors")
     public String handleAccessDenied(AccessDeniedException ex) {
@@ -86,7 +103,6 @@ public class ChatWebSocketController {
         return ex.getMessage();
     }
 
-
     @MessageExceptionHandler({QueryTimeoutException.class, RedisConnectionFailureException.class})
     @SendToUser("/queue/errors")
     public String handleRedisUnavailable(Exception ex) {
@@ -99,16 +115,5 @@ public class ChatWebSocketController {
     public String handleGeneral(Exception ex) {
         log.error("Unhandled STOMP exception", ex);
         return "Something went wrong. Please try again.";
-    }
-
-    @MessageExceptionHandler(MethodArgumentNotValidException.class)
-    @SendToUser("/queue/errors")
-    public String handleValidation(MethodArgumentNotValidException ex) {
-        String message = ex.getBindingResult().getFieldErrors().stream()
-                .map(e -> e.getField() + " " + e.getDefaultMessage())
-                .findFirst()
-                .orElse("Invalid message");
-        log.warn("STOMP validation failed: {}", message);
-        return message;
     }
 }
