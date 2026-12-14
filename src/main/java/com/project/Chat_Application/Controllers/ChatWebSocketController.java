@@ -11,7 +11,6 @@ import com.project.Chat_Application.Observability.CorrelationId;
 import com.project.Chat_Application.Service.Interfaces.ConversationParticipantInterface;
 import com.project.Chat_Application.Service.Interfaces.MessageInterface;
 import com.project.Chat_Application.Service.Interfaces.UserInterface;
-import io.lettuce.core.RedisCommandTimeoutException;
 import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,8 +22,7 @@ import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.messaging.simp.annotation.SendToUser;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Controller;
-import org.springframework.web.bind.MethodArgumentNotValidException;
-
+import org.springframework.messaging.handler.annotation.support.MethodArgumentNotValidException;
 import java.security.Principal;
 
 @Controller
