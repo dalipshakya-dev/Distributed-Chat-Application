@@ -36,3 +36,4 @@ docker-compose.env
 *.log
 .env
 .DS_Store
+burst.js
