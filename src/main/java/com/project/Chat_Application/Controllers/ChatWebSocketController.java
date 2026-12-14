@@ -12,14 +12,18 @@ import com.project.Chat_Application.Service.Interfaces.ConversationParticipantIn
 import com.project.Chat_Application.Service.Interfaces.MessageInterface;
 import com.project.Chat_Application.Service.Interfaces.UserInterface;
 import io.lettuce.core.RedisCommandTimeoutException;
+import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.QueryTimeoutException;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.messaging.handler.annotation.MessageExceptionHandler;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.messaging.simp.annotation.SendToUser;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Controller;
+import org.springframework.web.bind.MethodArgumentNotValidException;
 
 import java.security.Principal;
 
@@ -48,7 +52,7 @@ public class ChatWebSocketController {
     }
 
     @MessageMapping("/chat.sendMessage")
-    public void sendMessage(@Payload MessageRequestDto dto, Principal principal)
+    public void sendMessage(@Payload @Valid MessageRequestDto dto, Principal principal)
             throws JsonProcessingException {
         if (principal == null) {
             log.warn("Unauthenticated user trying to send a message over STOMP");
@@ -85,10 +89,10 @@ public class ChatWebSocketController {
     }
 
 
-    @MessageExceptionHandler(RedisCommandTimeoutException.class)
+    @MessageExceptionHandler({QueryTimeoutException.class, RedisConnectionFailureException.class})
     @SendToUser("/queue/errors")
-    public String handleRedisTimeout(RedisCommandTimeoutException ex) {
-        log.error("Redis command timed out while processing STOMP message", ex);
+    public String handleRedisUnavailable(Exception ex) {
+        log.error("Redis unavailable while processing STOMP message", ex);
         return "Message service is temporarily unavailable. Please try again.";
     }
 
@@ -97,5 +101,16 @@ public class ChatWebSocketController {
     public String handleGeneral(Exception ex) {
         log.error("Unhandled STOMP exception", ex);
         return "Something went wrong. Please try again.";
+    }
+
+    @MessageExceptionHandler(MethodArgumentNotValidException.class)
+    @SendToUser("/queue/errors")
+    public String handleValidation(MethodArgumentNotValidException ex) {
+        String message = ex.getBindingResult().getFieldErrors().stream()
+                .map(e -> e.getField() + " " + e.getDefaultMessage())
+                .findFirst()
+                .orElse("Invalid message");
+        log.warn("STOMP validation failed: {}", message);
+        return message;
     }
 }
