@@ -5,7 +5,6 @@ import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -25,7 +24,6 @@ public class RateLimiterService {
         Long allowed = stringRedisTemplate.execute(
                 slidingWindowScript,
                 List.of(key),
-                String.valueOf(Instant.now().toEpochMilli()),
                 String.valueOf(window.toMillis()),
                 String.valueOf(maxRequests),
                 String.valueOf(Math.max(1, window.toSeconds())),
