@@ -43,18 +43,18 @@ A horizontally-scaled, real-time chat backend built with Spring Boot. Two statel
                └───────────┘
 ```
 
-Both backend instances are completely interchangeable. Neither holds session state in memory: authentication is JWT-based, live-message delivery is coordinated through a shared Redis Stream, rate limits and refresh tokens live in Redis, and durable data lives in MySQL. A request can land on either instance and behave identically.
+Both backend instances are completely interchangeable. Neither holds session state in memory: authentication is JWT-based, live-message delivery is coordinated through a shared Redis Stream, rate limits and refresh tokens live in Redis, and durable data lives in MySQL. A request can land on either instance: storage, authorization, and history behave the same on both, and live delivery reaches the clients connected to each instance.
 
 ## Core Features
 
 - **Authentication and session management** — registration and login with BCrypt-hashed passwords, 15-minute JWT access tokens, and Redis-backed opaque refresh tokens with real server-side revocation on logout.
-- **Real-time messaging** — WebSocket/STOMP for bidirectional communication, authenticated on the CONNECT frame, with per-conversation topic subscriptions enforced by participation checks.
-- **Cross-instance message delivery** — messages sent through either instance reach clients connected to the other, coordinated through a Redis Stream rather than Pub/Sub, so delivery survives a brief disconnect and a consumer can resume from where it left off.
+- **Real-time messaging** — WebSocket/STOMP for bidirectional communication, authenticated on the CONNECT frame, with per-conversation topic subscriptions enforced by participation checks. Clients send and receive live messages over STOMP.
+- **Cross-instance message delivery** — messages sent over WebSocket through either instance reach clients connected to the other, coordinated through a Redis Stream rather than Pub/Sub, so delivery survives a brief disconnect and a consumer can resume from where it left off. Live delivery is WebSocket-only: a message sent over REST is stored and shown when a client loads history, but is not pushed to live subscribers.
 - **Event-driven side effects** — message creation publishes to Kafka, consumed independently by a notification service and an unread-count service, each with its own consumer group, retry policy, and dead-letter topic.
 - **Read receipts** — per-message `SENT`/`READ` status with a single bulk `UPDATE` on read, scoped correctly to exclude the reader's own messages.
 - **Atomic sliding-window rate limiting** — a Lua script running inside Redis enforces per-user limits on login attempts and message sends. The check, count, and record steps execute as one operation, so concurrent requests cannot exceed the limit. The state is shared across both instances, so the limit cannot be bypassed by load-balancing around it.
 - **Circuit breaker on live delivery** — a Resilience4j breaker protects the Redis write path; when Redis is down, messages still persist to MySQL and still reach Kafka, and the breaker stops hammering a dependency that's already failing.
-- **Input validation** — Bean Validation on REST request bodies and on STOMP message payloads, enforced before any business logic runs. Validation errors on the STOMP path are returned to the sender on their `/user/queue/errors` destination.
+- **Input validation** — Bean Validation on REST request bodies and on STOMP message payloads, enforced before any business logic runs. Validation errors on the STOMP path are sent to the sender's `/user/queue/errors` destination.
 - **Authorization-before-existence** — several endpoints check permission before checking whether a resource exists, so an unauthorized caller can't distinguish "forbidden" from "not found" and can't enumerate valid IDs.
 - **Full observability stack** — correlation IDs propagated across HTTP, WebSocket, and Kafka consumer threads; Prometheus metrics tagged per instance; Grafana dashboards; centralized logs in Loki queryable by correlation ID.
 
@@ -86,18 +86,20 @@ A conversation does not store its member list. Membership is expressed entirely 
 
 This is the path that exercises every layer of the system, and the one most worth being able to describe end to end.
 
-**Over WebSocket (the primary path):**
+**Over WebSocket (the primary path, used for live delivery):**
 
 1. Client sends a `SEND` frame to `/app/chat.sendMessage`, already authenticated from the CONNECT handshake.
 2. The payload is validated with `@Valid`. Invalid content, such as a blank message or one over 5000 characters, is rejected here and never reaches the database.
 3. `ChatWebSocketController` resolves the sender and checks participation in the target conversation.
-4. `MessageService.createMessage` runs. This is the same method the REST endpoint calls, so the next three steps apply identically to both entry points:
+4. `MessageService.createMessage` runs. This is the same method the REST send endpoint calls, so the steps below apply to both entry points:
    - An atomic sliding-window rate-limit check against Redis (20 messages / 10 seconds per user), executed as a single Lua script. A rejected request stops here, before any other work.
    - The message is saved to MySQL. This is the durability boundary; once this succeeds, the message exists regardless of what happens next.
    - A `MessageSentEvent` is published to Kafka, wrapped in try/catch so a Kafka outage never rolls back the save.
-5. The saved message is serialized and handed to `ChatStreamPublisher`, which writes it to the `chat-messages` Redis Stream behind a circuit breaker.
+5. On the WebSocket path only, the saved message is serialized and handed to `ChatStreamPublisher`, which writes it to the `chat-messages` Redis Stream behind a circuit breaker.
 6. Each backend instance runs its own `RedisStreamConsumer`, polling the stream every 500ms from its own saved checkpoint. On receiving the new entry, it deserializes the payload and pushes it to `/topic/conversation/{id}` via STOMP — delivering it to whichever clients are connected to *that* instance.
 7. Independently, Kafka's `NotificationConsumer` and `UnreadCountConsumer` process the same event from their own partitions, updating push notifications and Redis-backed unread counters.
+
+The REST send endpoint (`POST /api/messages`) is kept for tooling and tests. It runs the same persistence, rate-limiting, and Kafka steps, but does not publish to the Redis Stream. A message sent over REST is stored, and clients see it when they load history; it is not pushed to live subscribers.
 
 Notice what's decoupled from what: the database write never waits on Redis or Kafka. Live delivery never waits on notification or unread-count processing. A failure in any one of these doesn't cascade into the others — it's the direct consequence of choosing an event-driven design over a single synchronous call chain.
 
@@ -107,6 +109,8 @@ Each of these was a deliberate choice between real alternatives, not the only wa
 
 **Redis Streams over Redis Pub/Sub for live delivery.** Pub/Sub delivers only to subscribers connected at publish time — a disconnected client loses the message permanently. Streams persist entries and let each consumer track its own read position, so a client or instance that briefly drops can resume from its last processed ID instead of losing data.
 
+**STOMP for live sending and delivery; REST sending kept for tooling.** A chat client holds a WebSocket open, so it sends and receives live messages over STOMP. The REST send endpoint is kept because a single HTTP request is easy to script and returns its status directly, which is what the rate-limit and outage tests used. Because REST sends skip the stream, live delivery is a property of the WebSocket path only, and this is documented rather than hidden.
+
 **Horizontal scaling over a microservices split.** The system already behaves in the way that matters here — multiple stateless instances coordinating through shared infrastructure and surviving the loss of any one dependency. Splitting into separate services would introduce a service registry, distributed transactions, and an API gateway without strengthening the actual resilience story; it would be complexity added for its own sake rather than for a real requirement this system has.
 
 **Resilience4j configured programmatically rather than via the Spring Boot 3 starter.** The starter is incompatible with Spring Boot 4 at the time of writing. The breaker is built once in `ChatStreamPublisher`'s constructor and wraps only the one call that needs it — the Redis stream write — rather than being applied broadly and unnecessarily to everything that touches Redis.
@@ -115,7 +119,7 @@ Each of these was a deliberate choice between real alternatives, not the only wa
 
 **Rate limiting lives in Redis, not in application memory.** An in-memory counter on one instance is invisible to the other, so with two instances a naive implementation would let a client double its effective rate limit just by round-robining requests across them. A shared Redis Sorted Set makes the limit a property of the user, not of which instance happened to answer.
 
-**The rate-limit check runs as a Lua script, not as separate commands.** The first version issued four Redis commands in sequence: remove old entries, count, decide, and record. Those commands were not atomic. Two concurrent requests could both count 19 entries, both pass the check, and both record, letting a user exceed the limit under concurrency. The current version sends one script to Redis, and Redis executes a script without interleaving any other command. Each request therefore sees the result of every request before it. The script returns `1` for allowed and `0` for rejected; a rejected request is never recorded, so it does not consume a slot. Each recorded request uses a UUID as its sorted-set member, because two requests in the same millisecond would otherwise collapse into one entry and undercount.
+**The rate-limit check runs as a Lua script, not as separate commands.** The first version issued four Redis commands in sequence: remove old entries, count, decide, and record. Those commands were not atomic. Two concurrent requests could both count 19 entries, both pass the check, and both record, letting a user exceed the limit under concurrency. The current version sends one script to Redis, and Redis executes a script without interleaving any other command. Each request therefore sees the result of every request before it. The script returns `1` for allowed and `0` for rejected; a rejected request is never recorded, so it does not consume a slot. Each recorded request uses a UUID as its sorted-set member, because two requests in the same millisecond would otherwise collapse into one entry and undercount. The window time is read from Redis's own clock with `TIME` inside the script, so every instance evaluates the window against the same clock.
 
 **Refresh tokens are random, server-tracked strings, not JWTs.** A JWT verifies itself from its signature alone — that's exactly what makes it fast and stateless, and exactly what makes it impossible to revoke early. A refresh token needs the opposite property: the server has to be able to delete it on demand at logout, which requires the server to hold a record of it in the first place. Using JWTs for access (short-lived, self-verifying) and opaque tokens for refresh (long-lived, revocable) takes each mechanism where its properties actually fit.
 
@@ -133,11 +137,11 @@ Every claim below was reproduced against the running two-instance Docker stack, 
 
 **Rate limiter dependency on Redis.** A message send attempted during the same outage returned a `500` — the rate-limit check runs first in `MessageService.createMessage` and requires Redis, so a Redis outage blocks message creation entirely rather than silently skipping the limit. This is a real, acknowledged trade-off rather than an oversight: a fail-open limiter would keep accepting sends during an outage but stop enforcing the limit while doing so. The same request, replayed once Redis was back, succeeded normally.
 
-**Concurrent burst against the rate limit.** Fifty message requests were sent at the same instant against a limit of 20 per 10 seconds. The result was exactly 20 accepted (`201`), 30 rejected (`429`), and zero server errors. This was run after the Lua change; the same burst pattern against the earlier four-command version was the reason for the change.
+**Concurrent burst against the rate limit.** Fifty message requests were sent concurrently against a limit of 20 per 10 seconds. In one run the result was exactly 20 accepted (`201`), 30 rejected (`429`), and no server errors. The earlier four-command version was not burst-tested; its race was identified by analyzing the code.
 
 **Malformed stream record ("poison message").** A record with an invalid JSON payload was injected directly into the Redis stream. Both consumer instances logged the parse failure, wrote the record to the dead-letter stream with its original ID and the exception message attached, and continued processing every subsequent message without interruption or delay — confirming the per-record isolation fix holds under a real malformed entry, not just a hypothetical one.
 
-**Invalid STOMP payload.** A message with blank content sent over WebSocket was rejected by `@Valid` before reaching the database or the stream. The server logged `STOMP validation failed: content must not be blank`, and the stream length did not change for the rejected message. The subsequent valid message was created, published, and delivered by both instances.
+**Invalid STOMP payload.** A message with blank content sent over WebSocket was rejected by `@Valid` before reaching the database or the stream. The server logged `STOMP validation failed: content must not be blank`, and the stream length did not change for the rejected message. The subsequent valid message was created, published, and delivered by both instances. Receipt of the error frame by the test client has not yet been confirmed.
 
 **Instance restart with Redis unreachable at startup.** A backend instance was restarted while Redis was still down. It logged that its saved checkpoint was unreadable and correctly declined to replay from the beginning, instead retrying the checkpoint read on each subsequent poll — delivering nothing until Redis came back, rather than flooding reconnected clients with the entire message history.
 
@@ -152,11 +156,11 @@ Every claim below was reproduced against the running two-instance Docker stack, 
 - Every protected endpoint resolves the authenticated user from the validated JWT via `@AuthenticationPrincipal`; a client-supplied user ID in a request body is never trusted for identity.
 - Refresh tokens are opaque, randomly generated, stored in Redis with a 7-day TTL, and deleted on logout — giving the system actual revocation, which a bare JWT scheme cannot provide.
 - Authorization is checked identically on the REST and WebSocket paths because both call into the same service layer, so there is exactly one place where "is this user allowed to do this" is decided for each operation.
-- Login attempts are rate-limited per username (5 per minute) before the password is checked, so brute-force attempts are stopped before the expensive BCrypt comparison runs.
+- Login attempts are rate-limited per username (5 per minute) before the password is checked, so repeated guesses against one account are stopped before the expensive BCrypt comparison runs.
 
 ## Observability
 
-A correlation ID is generated per request and propagated through `MDC`, carried across HTTP filters, STOMP message handling, and Kafka consumer threads, so a single message's entire journey — REST call, MySQL write, Kafka publish, consumer processing, Redis delivery — can be traced with one query against Loki. Prometheus scrapes both instances independently with an `instance` label, and a provisioned Grafana dashboard tracks HTTP throughput, Redis stream poll rate, Kafka consumer lag, and HikariCP pool metrics. Health, liveness, and readiness probes check MySQL and Redis connectivity independently so an orchestrator can distinguish "starting up" from "degraded" from "healthy."
+A correlation ID is generated per request and propagated through `MDC`, carried across HTTP filters, STOMP message handling, and Kafka consumer threads. A message's journey — the send, the MySQL write, the Kafka publish, consumer processing, and, for WebSocket sends, Redis delivery — can be traced with one query against Loki. Prometheus scrapes both instances independently with an `instance` label, and a provisioned Grafana dashboard tracks HTTP throughput, Redis stream poll rate, Kafka consumer lag, and HikariCP pool metrics. Health, liveness, and readiness probes check MySQL and Redis connectivity independently so an orchestrator can distinguish "starting up" from "degraded" from "healthy."
 
 ### Log collection: Grafana Alloy
 
@@ -200,10 +204,11 @@ mvn clean test
 
 ## Known Limitations and Future Work
 
+- **Live delivery is WebSocket-only.** Messages sent over REST are stored and published to Kafka, but not to the Redis Stream, so subscribed clients receive them only when they reload history.
 - **Read receipts are a single status per message.** In a group conversation, the first participant to read a message marks it `READ` for everyone. Correct group semantics need a per-participant read-tracking table.
 - **Live delivery is not replayed after a circuit-breaker-open period.** Messages saved while Redis is unavailable are persisted to MySQL and published to Kafka, but never written to the Redis Stream, so connected clients receive them only when they reload history.
 - **The stream is capped at 1000 entries (`MAXLEN`).** A consumer that falls further behind than that loses those entries from live delivery. MySQL remains the source of truth.
-- **The rate-limit window uses each instance's own clock.** The timestamp is computed in Java and passed to the script, so two instances with clock drift would evaluate the window differently. Reading the time inside Redis with `TIME` would use one clock for all instances.
+- **Login rate limiting is keyed by username.** It limits repeated attempts against one account, but a client trying many different usernames is not limited by it. An IP-based limit would close that gap, with the cost that clients behind shared NAT addresses can be affected together.
 - **Duplicate delivery is reduced, not eliminated.** The consumer delivers to WebSocket clients before saving its checkpoint. A crash between the two redelivers that message. If the checkpoint write fails during a Redis outage, a restart can replay several messages. Clients deduplicate by `MessageResponseDto.id`.
 - **Dead-lettering is best effort.** If the write to `chat-messages.DLT` fails, the record is skipped and not stored. The dead-letter stream has no size limit and no consumer yet.
 - **The rate limiter fails closed on a Redis outage.** Message sending stops entirely rather than continuing without a limit. This favors limit correctness over availability and was confirmed by testing.
