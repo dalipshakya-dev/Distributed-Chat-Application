@@ -1,10 +1,12 @@
 package com.project.Chat_Application.Config;
 
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.connection.RedisStreamCommands;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -25,9 +27,7 @@ public class ChatStreamPublisher {
 
     public ChatStreamPublisher(@Qualifier("customRedisTemplate") RedisTemplate<String, Object> redisTemplate) {
         this.redisTemplate = redisTemplate;
-        //inside the constructor initialization
-        //It’s created once, when the publisher starts,
-        // and the same breaker is reused for every message.
+
         CircuitBreakerConfig config = CircuitBreakerConfig.custom()
                 .slidingWindowSize(10)
                 .minimumNumberOfCalls(5)
@@ -42,8 +42,14 @@ public class ChatStreamPublisher {
     public void publish(String payloadJson, String correlationId) {
         try {
             redisStreamBreaker.executeRunnable(() -> writeToStream(payloadJson, correlationId));
-        } catch (Exception e) {
-            publishFallback(payloadJson, correlationId, e);
+        } catch (CallNotPermittedException e) {
+            log.warn("Live delivery skipped, circuit breaker open cid={}", correlationId);
+        } catch (DataAccessException e) {
+            log.warn("Live delivery may not have reached Redis cid={}: {}",
+                    correlationId, e.getMessage());
+        } catch (RuntimeException e) {
+            log.error("Unexpected error publishing to stream cid={}", correlationId, e);
+            throw e;
         }
     }
 
@@ -55,10 +61,5 @@ public class ChatStreamPublisher {
         redisTemplate.opsForStream().add(
                 MapRecord.create(STREAM_KEY, body),
                 RedisStreamCommands.XAddOptions.maxlen(1000));
-    }
-
-    private void publishFallback(String payloadJson, String correlationId, Throwable t) {
-        log.warn("Redis stream unavailable, live delivery skipped cid={}: {}",
-                correlationId, t.getMessage());
     }
 }
