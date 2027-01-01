@@ -1,6 +1,7 @@
 package com.project.Chat_Application.Service.Impl;
 
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.project.Chat_Application.Config.RateLimiterService;
 import com.project.Chat_Application.Dto.DtoMapper.DtoMapper;
@@ -82,19 +83,27 @@ public class MessageService implements MessageInterface {
         messageToSave = messageRepository.save(messageToSave);
         log.info("Message Created Successfully by user {}", senderId);
 
-        MessageResponseDto saved =  dtoMapper.convertMessageToDto(messageToSave);
+        MessageResponseDto saved = dtoMapper.convertMessageToDto(messageToSave);
 
-        // publish event asynchronously to kafka!;
-        try{
+        try {
             MessageSentEvent event = MessageSentEvent.from(saved);
             event.setCorrelationId(CorrelationId.current());
             String eventJson = objectMapper.writeValueAsString(event);
-            kafkaTemplate.send(KafkaTopics.MESSAGE_SENT,String.valueOf(dto.getConversationId()),eventJson);
 
-            log.info("Published MessageSentEvent for messageId={}", saved.getId());
-
-        }catch (Exception e){
-            log.error("Failed to publish MessageSentEvent for messageId={}: {}",
+            kafkaTemplate.send(KafkaTopics.MESSAGE_SENT, String.valueOf(dto.getConversationId()), eventJson)
+                    .whenComplete((result, ex) -> {
+                        if (ex != null) {
+                            log.error("Failed to publish MessageSentEvent for messageId={}: {}",
+                                    saved.getId(), ex.getMessage());
+                        } else {
+                            log.info("Published MessageSentEvent for messageId={}", saved.getId());
+                        }
+                    });
+        } catch (JsonProcessingException e) {
+            log.error("Failed to serialize MessageSentEvent for messageId={}: {}",
+                    saved.getId(), e.getMessage());
+        } catch (RuntimeException e) {
+            log.error("Failed to hand MessageSentEvent to Kafka for messageId={}: {}",
                     saved.getId(), e.getMessage());
         }
         return saved;
