@@ -68,6 +68,7 @@ services:
       REDIS_PORT: 6379
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       INSTANCE_ID: backend1
+      SPRING_KAFKA_PRODUCER_PROPERTIES_MAX_BLOCK_MS: 3000
     depends_on:
       - mysql
       - redis
@@ -89,6 +90,7 @@ services:
       REDIS_PORT: 6379
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       INSTANCE_ID: backend2
+      SPRING_KAFKA_PRODUCER_PROPERTIES_MAX_BLOCK_MS: 3000
     depends_on:
       - mysql
       - redis
